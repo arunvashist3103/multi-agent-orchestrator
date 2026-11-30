@@ -6,7 +6,7 @@ from typing import Annotated, Literal, TypedDict
 
 from langchain.agents import create_agent
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import HumanMessage
+from langchain_core.messages import HumanMessage, AIMessage
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool, tool
 from langchain_groq import ChatGroq
@@ -28,6 +28,17 @@ def _thread_id(config: RunnableConfig) -> str:
     return str(config.get("configurable", {}).get("thread_id", "-"))
 
 
+def _extract_token_usage(messages: list) -> tuple[int, int]:
+    """Sum input and output tokens from AIMessage.usage_metadata across an agent run."""
+    input_tokens = 0
+    output_tokens = 0
+    for msg in messages:
+        if isinstance(msg, AIMessage) and isinstance(msg.usage_metadata, dict):
+            input_tokens += int(msg.usage_metadata.get("input_tokens", 0) or 0)
+            output_tokens += int(msg.usage_metadata.get("output_tokens", 0) or 0)
+    return input_tokens, output_tokens
+
+
 def _invoke_agent(agent, prompt: str, node: str, config: RunnableConfig):
     """Log one agent attempt without content; propagate results and failures.
 
@@ -47,11 +58,14 @@ def _invoke_agent(agent, prompt: str, node: str, config: RunnableConfig):
             (perf_counter() - started) * 1000,
         )
         raise
+    input_tokens, output_tokens = _extract_token_usage(result.get("messages", []))
     logger.info(
-        "Agent completed thread_id=%s node=%s duration_ms=%.2f",
+        "Agent completed thread_id=%s node=%s duration_ms=%.2f input_tokens=%s output_tokens=%s total_tokens=%s",
         thread_id, node, (perf_counter() - started) * 1000,
+        input_tokens, output_tokens, input_tokens + output_tokens,
     )
     return result
+
 
 
 class GraphState(TypedDict):

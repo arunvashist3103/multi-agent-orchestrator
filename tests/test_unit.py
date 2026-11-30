@@ -5,7 +5,7 @@ from unittest.mock import MagicMock
 import pytest
 from pydantic import ValidationError
 
-from graph import _create_web_search_tool, route_after_review
+from graph import _create_web_search_tool, _extract_token_usage, route_after_review
 from main import _format_response
 from schemas import ResearchRequest, ReviewDecision
 
@@ -118,3 +118,28 @@ def test_web_search_tool_formats_and_truncates_tavily_results():
     # Title prefix (12 chars) + truncated content (400 chars) = 362 chars max
     assert len(lines[0]) <= 415
     assert lines[1] == "- Source B: Short summary"
+
+
+# --- 4. Node Token Telemetry Contract Tests ---
+
+
+def test_extract_token_usage():
+    from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+
+    messages = [
+        HumanMessage(content="Research solid-state batteries"),
+        AIMessage(
+            content="",
+            usage_metadata={"input_tokens": 420, "output_tokens": 35, "total_tokens": 455},
+        ),
+        ToolMessage(content="- Snippet 1: Toyota targets 2027.", tool_call_id="call_1"),
+        AIMessage(
+            content="- Bullet point 1",
+            usage_metadata={"input_tokens": 810, "output_tokens": 115, "total_tokens": 925},
+        ),
+        AIMessage(content="- No metadata"),
+    ]
+
+    assert _extract_token_usage(messages) == (1230, 150)
+    assert _extract_token_usage([]) == (0, 0)
+
