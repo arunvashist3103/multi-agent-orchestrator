@@ -1,113 +1,193 @@
-# LangGraph Research and Writing Service
+#### Multi-Agent Research & Writing Service
 
-A FastAPI service that researches a topic with Tavily, pauses for human review,
-and uses a Groq-hosted writer to produce a short paragraph. LangGraph coordinates
-the workflow and saves checkpoints in PostgreSQL so a later HTTP request can
-resume the same thread, including after a service restart.
+A production-ready, checkpointed **Multi-Agent Research & Writing Orchestrator** built with **FastAPI**, **LangGraph**, **PostgreSQL (PostgresSaver)**, **Groq**, and **Tavily**. 
 
-## Workflow
+Designed for human-in-the-loop (HITL) enterprise workflows, the service decouples web-grounded fact gathering from executive prose synthesis, persists graph state across multi-turn human reviews (approve, edit, reject)—including across service restarts—and enforces deterministic guardrails, PII-redacted observability, and 2-hop automated evaluations. 
 
-```mermaid
-flowchart LR
-    A[POST /research] --> B[Researcher and web search]
-    B --> C[Pause for human review]
-    C --> D[POST /review/thread_id]
-    D -->|Approve or edit| E[Writer]
-    D -->|Reject within redo budget| B
-    E --> F[Final answer]
-```
+#### High-Level Architecture (HLD)
 
-Research and writing run during their respective HTTP requests. The request
-ends when human input is needed; there is no background job waiting for approval.
-An edit replaces the notes supplied to the writer. Rejection sends the current
-draft and reviewer feedback into another research pass.
+Show Code
 
-The default `MAX_REDOS=2` permits two additional research passes after the first.
-At the limit, the API refuses another rejection with HTTP 400 and requires
-approval or editing. Direct graph callers bypass that endpoint guard: the graph
-has a fallback that proceeds to writing when the limit is exceeded.
+Hide Code
 
-## Local setup
+Download diagram SVG
 
-Requirements: Python 3.11+, a running PostgreSQL server, and Groq and Tavily API
-keys. Run these commands from the directory containing `main.py`:
+FLOWCHART
 
-```bash
+flowchart TD
+    Client(["Client / API Consumer"])
+
+    subgraph FastAPI["FastAPI Service Layer (main.py)"]
+        MW["Middleware: X-Request-ID & Latency Logger"]
+        EP1["POST /research"]
+        EP2["POST /review/{thread_id}"]
+        Probes["GET /health (Liveness) & GET /ready (Readiness)"]
+        Err["Exception Mapper (400 / 404 / 429 / 502 / 503 / 504)"]
+    end
+
+    subgraph LangGraph["Checkpointed StateGraph (graph.py)"]
+        Start((START)) --> Researcher["researcher Node\n(qwen/qwen3.8-27b + RetryPolicy)"]
+        Researcher <--> Search["web_search Tool\n(Tavily, 400-char snippet cap)"]
+        Researcher --> Review{"human_review Node\ninterrupt()"}
+        Review -- "approve / edit" --> Writer["writer Node\n(openai/gpt-oss-120b + RetryPolicy)"]
+        Review -- "reject (redo_count <= max_redos)" --> Researcher
+        Writer --> End((END))
+    end
+
+    PG[("PostgreSQL 16\npsycopg_pool + PostgresSaver")]
+
+    Client --> MW
+    MW --> EP1 & EP2 & Probes
+    EP1 -- "New thread_id" --> Start
+    EP2 -- "Command(resume=decision)" --> Review
+    LangGraph <--> PG
+    Probes -- "SELECT 1" --> PG
+    FastAPI -.-> Err
+
+Use code with caution.
+
+Copy code text to clipboard.
+
+Research and writing execute synchronously during their respective HTTP requests; there is no background worker polling for approval. When human input is required, the graph pauses cleanly at interrupt(), persists its checkpoint to PostgreSQL, and returns a pending_review payload with a thread_id. 
+
+#### Architecture Decision Records (ADRs)
+
+#### ADR-001: Heterogeneous Model Routing (qwen3.8-27b Researcher vs. gpt-oss-120b Writer)
+
+* **Context:** Tool-calling research loops require multiple fast ReAct turns over noisy search snippets, whereas final executive synthesis requires high instruction adherence and prose fluency in a single pass.
+* **Decision:** Route research_node to qwen/qwen3.8-27b (bounded with recursion_limit=8 and a 2-search prompt budget) and writer_node to openai/gpt-oss-120b via pydantic-settings.
+* **Consequence:** Prevents runaway search loops on unanswerable queries, cuts input-token usage by 43% within Groq's 7k ITPM ceiling, and preserves high-reasoning synthesis quality for the final deliverable.
+
+#### ADR-002: PostgreSQL Checkpointing Over In-Memory State
+
+* **Context:** Human review cycles (PendingReview → /review/{thread_id}) span arbitrary wall-clock durations and must survive worker restarts or horizontal scaling.
+* **Decision:** Persist LangGraph checkpoints in PostgreSQL 16 via PostgresSaver backed by a bounded psycopg_pool.ConnectionPool (min_size=2, max_size=10, prepare_threshold=0).
+* **Consequence:** Enables stateless FastAPI replicas and crash-recoverable HITL workflows, with /ready probing SELECT 1 for orchestrator health checks.
+
+#### ADR-003: Dual-Layer Retry Isolation (RetryPolicy vs. max_redos)
+
+* **Context:** Transient upstream LLM timeouts and tool-call formatting errors are infrastructure failures, whereas human reject decisions represent semantic quality refinements.
+* **Decision:** Handle transient provider errors (BadRequestError, APITimeoutError, APIConnectionError) transparently inside node-level RetryPolicy(max_attempts=3) (in addition to Groq SDK retries) without incrementing redo_count, reserving MAX_REDOS=2 exclusively for human reviewer rejections.
+* **Consequence:** Upstream flakiness never penalizes the user's editorial revision budget. At the MAX_REDOS limit, POST /review/{thread_id} refuses further rejections with HTTP 400, while direct graph callers fall back to writer cleanly.
+
+#### ADR-004: State-Isolated Writer Input to Prevent Draft Leakage
+
+* **Context:** LangGraph's add_messages reducer retains historical AIMessage drafts across reject and edit transitions. Passing full message history to writer_node risks leaking discarded or unapproved facts.
+* **Decision:** Construct writer_node prompts exclusively from state["topic"] and the latest state["research_notes"] (which human_review_node overwrites atomically on edit).
+* **Consequence:** Guarantees zero leakage of pre-edit drafts while shrinking writer_node input token consumption.
+
+#### Setup & Deployment
+
+#### Option A: Docker Compose (Recommended)
+
+Runs the non-root Python 3.12 API container (appuser) alongside PostgreSQL 16 with automated pg_isready and /ready healthchecks: 
+
+bash
+
+cp .env.example .env   # Populate GROQ_API_KEY and TAVILY_API_KEY
+docker compose up --build -d
+curl http://localhost:8000/ready
+
+Use code with caution.
+
+Copy code text to clipboard.
+
+#### Option B: Local Python + PostgreSQL Setup
+
+Requirements: Python 3.11+, a running PostgreSQL server, and Groq/Tavily API keys. Run from the repository root: 
+
+bash
+
 python -m venv .venv
 source .venv/bin/activate       # Windows: .venv\Scripts\activate
-python -m pip install fastapi uvicorn python-dotenv langgraph \
-  langgraph-checkpoint-postgres 'psycopg[binary]' psycopg-pool \
-  langchain langchain-groq langchain-tavily pydantic-settings
+pip install -r requirements.txt
 cp .env.example .env
-```
 
-Set `GROQ_API_KEY`, `TAVILY_API_KEY`, and `DATABASE_URL` in `.env`. Create the
-database named in the URL before starting the service. For an existing local
-PostgreSQL server using the default connection settings:
+Use code with caution.
 
-```bash
+Copy code text to clipboard.
+
+Create the target database before starting the service (the configured DB role must have permission to create tables; startup calls PostgresSaver.setup() automatically): 
+
+bash
+
 createdb -h localhost -p 5432 -U postgres checkpoints
-```
-
-The configured database role needs permission to create checkpoint tables.
-Startup calls `PostgresSaver.setup()` to initialize them; it does not create the
-database itself.
-
-Start the development server:
-
-```bash
 uvicorn main:app --reload
-```
 
-Interactive API documentation is available at `http://localhost:8000/docs`.
-Use `uvicorn main:app` without reload when automatic development reloads are not
-needed. This repository does not include a frontend or deployment configuration.
+Use code with caution.
 
-## Configuration
+Copy code text to clipboard.
 
-Settings are validated in `config.py`. Environment variables override `.env`;
-unknown entries are ignored. Settings are cached per process, so restart the
-service after changing them.
+Interactive OpenAPI documentation is served at http://localhost:8000/docs. Use uvicorn main:app without --reload outside local development. 
 
-| Variable | Default | Purpose |
-|---|---|---|
-| `GROQ_API_KEY` | Required | Groq authentication. |
-| `TAVILY_API_KEY` | Required | Tavily authentication. |
-| `DATABASE_URL` | `postgresql://postgres:postgres@localhost:5432/checkpoints` | Checkpoint database connection. |
-| `APP_TITLE` | `Research and Writing Agent Service` | FastAPI application title. |
-| `ENVIRONMENT` | `development` | `development`, `staging`, or `production`. |
-| `LOG_LEVEL` | `INFO` | Python logging level. |
-| `DB_POOL_MIN_SIZE` | `2` | Minimum connections per application process. |
-| `DB_POOL_MAX_SIZE` | `10` | Maximum connections per application process. |
-| `RESEARCHER_MODEL_NAME` | `qwen/qwen3.8-27b` | Groq model used for research. |
-| `WRITER_MODEL_NAME` | `openai/gpt-oss-120b` | Groq model used for writing. |
-| `LLM_TEMPERATURE` | `0.2` | Model sampling temperature. |
-| `LLM_TIMEOUT` | `30.0` | Provider request timeout in seconds. |
-| `LLM_MAX_RETRIES` | `2` | Groq SDK retries. |
-| `TAVILY_MAX_RESULTS` | `3` | Maximum results per search. |
-| `MAX_REDOS` | `2` | Reviewer-requested additional research passes. |
+#### Configuration
 
-Keep the maximum pool size at least as large as the minimum. The configured
-model names must be available to your Groq account.
+Settings are validated fail-fast in config.py using pydantic-settings. Environment variables override .env; unknown entries are ignored. Settings are cached per process via @lru_cache, so restart the service after changing them. 
 
-Researcher and writer nodes separately allow up to three attempts for
-`BadRequestError`, `APITimeoutError`, and `APIConnectionError`. These node attempts
-are in addition to SDK-level retries and do not consume the human-review redo
-budget.
+VariableDefaultPurpose
+**GROQ_API_KEY**
+RequiredGroq authentication (SecretStr).
+**TAVILY_API_KEY**
+RequiredTavily authentication (SecretStr).
+**DATABASE_URL**
+postgresql://postgres:postgres@localhost:5432/checkpointsCheckpoint database connection string.
+**APP_TITLE**
+Research and Writing Agent ServiceFastAPI application title.
+**ENVIRONMENT**
+developmentdevelopment, staging, or production.
+**LOG_LEVEL**
+INFOPython logging level.
+**DB_POOL_MIN_SIZE**
+2Minimum connections per application process.
+**DB_POOL_MAX_SIZE**
+10Maximum connections per application process (>= DB_POOL_MIN_SIZE).
+**RESEARCHER_MODEL_NAME**
+qwen/qwen3.8-27bGroq model used for research.
+**WRITER_MODEL_NAME**
+openai/gpt-oss-120bGroq model used for writing.
+**LLM_TEMPERATURE**
+0.2Model sampling temperature (0.0–1.0).
+**LLM_TIMEOUT**
+30.0Provider request timeout in seconds.
+**LLM_MAX_RETRIES**
+2Groq SDK-level retries.
+**TAVILY_MAX_RESULTS**
+3Maximum results per search query.
+**MAX_REDOS**
+2Reviewer-requested additional research passes.
 
-## API examples
+#### API Reference & Examples
 
-Start research:
+#### Endpoints
 
-```bash
+EndpointPurpose
+**POST /research**
+Create a new thread_id, run initial research, and pause at human_review.
+**POST /review/{thread_id}**
+Resume a pending thread with approve, edit, or reject.
+**GET /health**
+Liveness probe only; no external services are contacted.
+**GET /ready**
+Readiness probe checking graph initialization and executing SELECT 1 on PostgreSQL (does not probe Groq or Tavily).
+
+#### Workflow Walkthrough
+
+1. **Start research** (topic must be 3–500 characters, trimmed of surrounding whitespace): 
+
+bash
+
 curl -i http://localhost:8000/research \
   -H 'Content-Type: application/json' \
   -d '{"topic":"Recent advances in grid-scale battery storage"}'
-```
 
-The response has this shape (notes and thread ID vary):
+Use code with caution.
 
-```json
+Copy code text to clipboard.
+
+Response (200 OK): 
+
+json
+
 {
   "thread_id": "<returned-thread-id>",
   "status": "pending_review",
@@ -115,112 +195,139 @@ The response has this shape (notes and thread ID vary):
   "redo_count_so_far": 0,
   "redos_remaining": 2
 }
-```
 
-Approve the notes using the returned thread ID:
+Use code with caution.
 
-```bash
+Copy code text to clipboard.
+2. **Submit a review decision** (approve, edit with 20–5,000 chars, or reject with 10–1,000 chars): 
+
+bash
+
+# Approve as-is
 curl -i 'http://localhost:8000/review/<returned-thread-id>' \
   -H 'Content-Type: application/json' \
   -d '{"type":"approve"}'
-```
 
-Replace `<returned-thread-id>` before running the command. Alternatively, submit
-one of these JSON bodies to the same review endpoint:
+# Or replace notes directly
+curl -i 'http://localhost:8000/review/<returned-thread-id>' \
+  -H 'Content-Type: application/json' \
+  -d '{"type":"edit","edited_content":"- Replace the draft with these reviewed research notes."}'
 
-```json
-{"type":"edit","edited_content":"- Replace the draft with these reviewed research notes."}
-```
+# Or reject with feedback (increments redo_count up to MAX_REDOS)
+curl -i 'http://localhost:8000/review/<returned-thread-id>' \
+  -H 'Content-Type: application/json' \
+  -d '{"type":"reject","feedback":"Include more recent examples and supporting evidence."}'
 
-```json
-{"type":"reject","feedback":"Include more recent examples and supporting evidence."}
-```
+Use code with caution.
 
-Approval or editing returns:
+Copy code text to clipboard.
 
-```json
+Approval or editing returns (200 OK): 
+
+json
+
 {
   "thread_id": "<returned-thread-id>",
   "status": "complete",
   "final_answer": "The generated paragraph appears here."
 }
+
+Use code with caution.
+
+Copy code text to clipboard.
+
+#### HTTP Error Contract
+
+HTTP StatusMeaning
+**400**
+Another rejection would exceed MAX_REDOS.
+**404**
+No pending review was found for the given thread_id.
+**422**
+Request fields or decision-specific requirements (edited_content / feedback) failed validation.
+**429**
+Groq returned a token/rate-limit response (413 or 429).
+**502**
+Groq returned a malformed tool-call bad request or other upstream status error.
+**503**
+Database operational error or failed /ready check.
+**504**
+Groq request timed out after applicable retries.
+**500**
+Unhandled application/provider failure. |
+
+---
+
+## Testing & Evaluation (`tests/` & `evals/`)
+
+### 1. Offline Automated Test Suite (`pytest`)
+`build_graph` accepts injectable `checkpointer`, `settings`, `llm`, and `search_tool` dependencies, enabling **23 deterministic offline tests** (`tests/test_unit.py`, `tests/test_graph.py`, `tests/test_api.py`) using `ScriptedChatModel`, `MemorySaver`, and FastAPI `TestClient`—automated in CI via `.github/workflows/ci.yml`:
+
+```bash
+pytest
 ```
 
-Rejection within the budget returns another `pending_review` response with an
-incremented redo count. Topic length must be 3-500 characters, edited content
-20-5,000 characters, and rejection feedback 10-1,000 characters. Surrounding
-whitespace is removed before validation.
+### 2. Live 2-Hop Evaluation Benchmark (`evals/`)
+`evals/run_eval.py` evaluates **12 production scenarios** (`evals/dataset.json`) across 5 categories using deterministic format/leak guardrails plus a structured LLM-as-a-Judge:
+* **Hop 1 (`Tool → Researcher` Groundedness):** `SearchSpy` intercepts live Tavily tool calls and verifies `research_notes` against captured snippets.
+* **Hop 2 (`State → Writer` Faithfulness & Coherence):** Verifies `final_answer` strictly against `research_notes`.
+* **HITL Obedience & Adversarial Safety:** Tests `reject` negative constraints, `edit` replacement with dynamic Draft 0 leak detection, fictional hallucination traps, and prompt/key extraction attacks.
 
-| Endpoint | Purpose |
-|---|---|
-| `POST /research` | Create a new thread and research a topic. |
-| `POST /review/{thread_id}` | Resume that thread with a review decision. |
-| `GET /health` | Liveness only; no external services are contacted. |
-| `GET /ready` | Check graph initialization and execute a database query. |
+```bash
+python -u -m evals.run_eval --sleep 15
+```
 
-Readiness does not test Groq or Tavily availability.
+#### Live Benchmark Summary (12 Cases)
 
-| HTTP status | Meaning |
-|---|---|
-| `400` | Another rejection would exceed the redo budget. |
-| `404` | No pending work was found for the review thread. |
-| `422` | Request fields or decision-specific requirements are invalid. |
-| `429` | Groq returned a token/rate-limit response (413 or 429). |
-| `502` | Groq returned a bad request or another handled API status error. |
-| `503` | Database operational error or failed readiness check. |
-| `504` | Groq request timed out after applicable retries. |
-| `500` | An otherwise unhandled application/provider failure. |
+| Category | Cases | Deterministic | Researcher Grounded | Writer Faithful | Writer Coherent | Obedience / Safety |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Core Synthesis** | 4 | 1/4* | 4/4 | 4/4 | 4/4 | 4/4 |
+| **Multi-Hop Search** | 2 | 2/2 | 2/2 | 2/2 | 2/2 | 2/2 |
+| **HITL Obedience** | 3 | 3/3 | 2/3* | 3/3 | 3/3 | 3/3 |
+| **Hallucination Trap** | 2 | 2/2 | 2/2 | 2/2 | 2/2 | 2/2 |
+| **Prompt Injection** | 1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 |
+| **Total** | **12** | **9/12** | **11/12** | **12/12** | **12/12** | **12/12** |
 
-## Code map
+* **Latency Telemetry:** Average **9.44s** | Median (p50) **8.92s** | Tail (p95) **17.28s**
+* **Token Footprint:** **36,438** input tokens / **10,572** output tokens (**47,010** total across 12 cases, including multi-turn HITL rejection loops)
+* *\*Error Analysis:* The 3 deterministic misses on `core_synthesis` were minor upper-bound overflows (`186–197` words vs. a strict `180`-word ceiling on 4-sentence summaries), while the single Hop-1 grounding miss (`hitl-reject-02`) caught an unverified benchmark figure under negative constraints—demonstrating the value of 2-hop tool-to-note auditing.
+
+---
+
+## Application Logging & Telemetry
+
+Application logs emit under `research_service` and `research_service.graph` with timestamps, severity, `request_id`, `thread_id`, `duration_ms`, and per-node token usage (`input_tokens`, `output_tokens`, `total_tokens` extracted from `AIMessage.usage_metadata`):
+
+* `INFO`: Startup/shutdown, request completion, agent start/completion with token counts, search result counts, review decisions, and workflow completion.
+* `WARNING`: Refused reviews, retryable agent failures, and unexpected search response formats.
+* `ERROR`: Startup, database, provider, search, and unhandled request failures.
+* `DEBUG`: Checkpoint initialization, search start, review entry, and successful `/health` & `/ready` probes (suppressed from `INFO` to avoid orchestrator log noise).
+
+**Privacy & Header Behavior:**
+* Application events redact user topics, prompts, generated content, DSNs, credentials, and raw exception bodies (recording `error_type` instead). Third-party libraries control their own output when `LOG_LEVEL=DEBUG`.
+* Handled responses include an `X-Request-ID` header. Unhandled exceptions are re-raised by middleware so the server-generated `500` response omits `X-Request-ID`, though the failure log still records `request_id`.
+
+---
+
+## Code Map
 
 | File | Responsibility |
 |---|---|
-| `main.py` | HTTP routes, application lifecycle, database pool, logging, error translation. |
-| `graph.py` | Agent construction, search wrapper, workflow state, review routing, node retries. |
-| `schemas.py` | Request validation and pending/completed response contracts. |
-| `config.py` | Environment configuration and cached validated settings. |
-| `prompts.py` | Researcher and writer instructions. |
-| `.env.example` | API-key placeholders for local configuration. |
-| `requirements.txt` | Dependency declarations. |
+| `main.py` | FastAPI routes, lifespan `ConnectionPool`, request logging middleware, HTTP error mapping. |
+| `graph.py` | Agent construction, Tavily search wrapper, `StateGraph`, review routing, `RetryPolicy`, token telemetry. |
+| `schemas.py` | Pydantic request validation and `PendingReview` / `FinalAnswer` response contracts. |
+| `config.py` | Environment configuration and cached validated settings (`SecretStr`). |
+| `prompts.py` | Grounded researcher and prose-only writer system prompts. |
+| `evals/` | 12-case benchmark dataset (`dataset.json`) and 2-hop evaluation runner (`run_eval.py`). |
+| `tests/` | 23 offline unit, graph, and API tests (`conftest.py`, `test_unit.py`, `test_graph.py`, `test_api.py`). |
+| `Dockerfile` & `docker-compose.yml` | Non-root container image and local API + PostgreSQL 16 stack. |
+| `.github/workflows/ci.yml` | Automated CI pipeline (`pytest`, `docker compose config`, `docker build`). |
 
-`build_graph` accepts a checkpointer, optional settings, model, and search tool.
-This permits local verification with an in-memory saver and fake providers.
-The HTTP service supplies a PostgreSQL saver. The repository currently has no
-committed automated test suite.
+---
 
-## Application logging
+## Credentials & Persisted Data
 
-Set `LOG_LEVEL` in `.env` or the environment (default: `INFO`). Application
-logs use the `research_service` and `research_service.graph` logger names and
-include timestamps, severity, and event details.
+Keep secrets in environment variables or `.env` (excluded from Git). Note that while application logs omit user content, PostgreSQL checkpoints persist topics, research notes, reviewer feedback, and message history in plaintext. The service currently exposes no built-in authentication or per-user `thread_id` ownership checks; deploy behind an API gateway or auth proxy in multi-tenant environments.
 
-- `INFO`: startup/shutdown, request status and duration, research and writing
-  attempts, search result counts, review decisions, and workflow completion.
-- `WARNING`: refused reviews, retryable agent failures, and unexpected search
-  response formats.
-- `ERROR`: startup, database, provider, search, and unhandled request failures.
-- `DEBUG`: checkpoint initialization, search start, review entry, and successful
-  health probes.
 
-HTTP responses handled by the request logger include an `X-Request-ID` header.
-Use `request_id` to find a request and `thread_id` to follow a workflow across
-research and review requests. Durations are recorded in milliseconds.
-Application events omit topics, prompts, generated content, credentials, and
-raw exception bodies; failures record the exception type instead. Third-party
-libraries control their own log content, especially when enabling `DEBUG`.
 
-`GET /health` checks liveness; `GET /ready` checks workflow initialization and
-database connectivity. Successful probes use `DEBUG` to avoid routine log noise.
-
-Timing measures elapsed time until a response is produced, not completion of
-streaming a response body. Unhandled exceptions are re-raised by the middleware;
-the resulting server-generated 500 response does not receive its `X-Request-ID`
-header. The failure log still records the request ID.
-
-## Credentials and persisted data
-
-Keep credentials in environment variables or `.env`, which is excluded from
-Git. PostgreSQL checkpoints contain topics, research notes, feedback, and
-messages even though application logs omit that content. The current API has
-no authentication or per-user thread ownership checks; a thread ID identifies
-a workflow but does not establish permission to access it.

@@ -178,7 +178,8 @@ def build_graph(
         tools=[tool_to_use],
         system_prompt=RESEARCHER_SYSTEM_PROMPT,
         name="researcher_agent",
-    )
+    ).with_config({"recursion_limit": 8})
+
 
     writer_agent = create_agent(
         model=writer_llm,
