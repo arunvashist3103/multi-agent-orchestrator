@@ -36,4 +36,5 @@ jobs:
         run: docker build -t langgraph-research-service:ci .
 
       - name: Build frontend Docker image
-        run: docker build -f frontend/Dockerfile -t langgraph-research-frontend:ci .
+        run: docker build -f frontend/Dockerfile -t langgraph-research-frontend:ci ./frontend
+
