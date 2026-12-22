@@ -27,10 +27,16 @@ jobs:
           pip install -r frontend/requirements.txt
 
       - name: Run pytest suite
+        env:
+          GROQ_API_KEY: "test-groq-key"
+          TAVILY_API_KEY: "test-tavily-key"
+          DATABASE_URL: "postgresql://test:test@localhost:5432/testdb"
         run: pytest -v
 
       - name: Validate docker-compose configuration
-        run: docker compose config --quiet
+        run: |
+          cp -n .env.example .env
+          docker compose config --quiet
 
       - name: Build backend Docker image
         run: docker build -t langgraph-research-service:ci .

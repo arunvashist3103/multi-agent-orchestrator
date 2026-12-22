@@ -74,9 +74,12 @@ def test_route_after_review_returns_expected_node(review_action, expected_next):
     assert route_after_review(state) == expected_next
 
 
-def test_format_response_maps_interrupt_and_final_answer():
+def test_format_response_maps_interrupt_and_final_answer(monkeypatch, test_settings):
+    import main
     from langchain_core.messages import AIMessage
     from langgraph.types import Interrupt
+
+    monkeypatch.setitem(main._state, "settings", test_settings)
 
     interrupt_result = {
         "__interrupt__": [

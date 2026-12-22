@@ -14,9 +14,9 @@ import main
 
 
 @pytest.fixture
-def client(make_graph, monkeypatch):
+def client(make_graph, monkeypatch, test_settings):
     """TestClient bypassing real Postgres lifespan and injecting mocked pool + graph."""
-    monkeypatch.setattr(main, "settings", main.settings.model_copy(update={"max_redos": 2}))
+    monkeypatch.setitem(main._state, "settings", test_settings.model_copy(update={"max_redos": 2}))
 
     def _configure(responses: list[str]):
         graph, fake_llm = make_graph(responses=responses)

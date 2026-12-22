@@ -18,37 +18,39 @@ from graph import build_graph
 from schemas import ResearchRequest, ReviewDecision, PendingReview, FinalAnswer
 from config import get_settings
 
-settings = get_settings()
-
-logging.basicConfig(
-    level=getattr(logging, settings.log_level.upper(), logging.INFO),
-    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
-)
+# No settings needed here; lifespan applies the configured level.
+logging.basicConfig(format="%(asctime)s | %(levelname)s | %(name)s | %(message)s")
 logger = logging.getLogger("research_service")
 
 # Process-local resources; workflow state is persisted in PostgreSQL.
 _state = {}
 
 @asynccontextmanager
-async def lifespan(_: FastAPI):
-    """Initialize checkpoints and the graph; release service resources on exit."""
+async def lifespan(app: FastAPI):
+    """Load settings, initialize checkpoints and the graph; release resources on exit."""
     started = perf_counter()
     initialized = False
-    logger.info(
-        "Service starting environment=%s pool_min_size=%s pool_max_size=%s",
-        settings.environment, settings.db_pool_min_size, settings.db_pool_max_size,
-    )
     try:
+        settings = get_settings()
+        logging.getLogger().setLevel(getattr(logging, settings.log_level.upper(), logging.INFO))
+        app.title = settings.app_title
+        logger.info(
+            "Service starting environment=%s pool_min_size=%s pool_max_size=%s",
+            settings.environment, settings.db_pool_min_size, settings.db_pool_max_size,
+        )
         with ConnectionPool(
-            conninfo=str(settings.database_url),
+            conninfo=settings.database_url.get_secret_value(),
             min_size=settings.db_pool_min_size,
             max_size=settings.db_pool_max_size,
-            kwargs={"autocommit": True, "prepare_threshold": 0},
+            open=False,  # Opened by the context manager, never at construction.
+            check=ConnectionPool.check_connection,
+            kwargs={"autocommit": True, "prepare_threshold": 0, "connect_timeout": 10},
         ) as pool:
             logger.debug("Initializing PostgreSQL checkpoint tables")
             checkpointer = PostgresSaver(pool)
             checkpointer.setup()
 
+            _state["settings"] = settings
             _state["pool"] = pool
             _state["graph"] = build_graph(checkpointer=checkpointer, settings=settings)
             initialized = True
@@ -69,7 +71,7 @@ async def lifespan(_: FastAPI):
     logger.info("Service shutdown complete")
     
 
-app = FastAPI(title=get_settings().app_title, lifespan=lifespan)
+app = FastAPI(lifespan=lifespan)
 
 @app.middleware("http")
 async def log_requests(request: Request, call_next):
@@ -182,12 +184,13 @@ def _format_response(thread_id: str, result: dict):
             thread_id, payload["redo_count_so_far"],
         )
     
+        max_redos = _state["settings"].max_redos
         return PendingReview(
             thread_id = thread_id,
             status = "pending_review",
             bullet_points = payload["bullet_points"],
             redo_count_so_far = payload["redo_count_so_far"],
-            redos_remaining = max(0, settings.max_redos - payload["redo_count_so_far"])
+            redos_remaining = max(0, max_redos - payload["redo_count_so_far"])
         )
 
     logger.info("Workflow completed thread_id=%s", thread_id)
@@ -235,6 +238,7 @@ def submit_review(thread_id : str, decision: ReviewDecision, http_request: Reque
     )
     config = {"configurable" : {"thread_id" : thread_id}}
     graph = _state["graph"]
+    max_redos = _state["settings"].max_redos
 
     state = graph.get_state(config)
 
@@ -243,14 +247,14 @@ def submit_review(thread_id : str, decision: ReviewDecision, http_request: Reque
         raise HTTPException(status_code=404, detail="No pending review for this thread_id")
 
     current_redos = state.values.get("redo_count", 0)
-    if decision.type == "reject" and current_redos >= settings.max_redos:
+    if decision.type == "reject" and current_redos >= max_redos:
         logger.warning(
             "Review refused thread_id=%s reason=retry_limit redo_count=%s max_redos=%s",
-            thread_id, current_redos, settings.max_redos,
+            thread_id, current_redos, max_redos,
         )
         raise HTTPException(
             status_code=400,
-            detail=f"Maximum retries ({settings.max_redos}) reached. Please approve or edit the research notes.",
+            detail=f"Maximum retries ({max_redos}) reached. Please approve or edit the research notes.",
         )
 
     # The same thread ID resumes its checkpoint; Command supplies the review.
