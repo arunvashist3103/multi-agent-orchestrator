@@ -34,9 +34,7 @@ jobs:
         run: pytest -v
 
       - name: Validate docker-compose configuration
-        run: |
-          cp -n .env.example .env
-          docker compose config --quiet
+        run: docker compose config --quiet
 
       - name: Build backend Docker image
         run: docker build -t langgraph-research-service:ci .
