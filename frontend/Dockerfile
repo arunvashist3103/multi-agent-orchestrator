@@ -14,10 +14,10 @@ WORKDIR /app
 
 RUN useradd --create-home --shell /bin/bash appuser
 
-COPY requirements.txt ./frontend/requirements.txt
+COPY frontend/requirements.txt ./frontend/requirements.txt
 RUN python -m pip install --upgrade pip && python -m pip install -r ./frontend/requirements.txt
 
-COPY . ./frontend/
+COPY frontend/ ./frontend/
 RUN chown -R appuser:appuser /app
 
 USER appuser
